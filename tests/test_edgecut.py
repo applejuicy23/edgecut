@@ -195,6 +195,25 @@ class EdgecutTests(unittest.TestCase):
             planned = edgecut.plan(source, start, end)
             self.assert_exact_clip(output, source, start, end, copied=planned['body_frames'])
 
+    def test_explicit_executable_paths_for_single_and_batch_cuts(self):
+        source = self.directory / 'source.mp4'
+        make_video(source)
+        ffmpeg = Path(shutil.which('ffmpeg')).resolve()
+        ffprobe = Path(shutil.which('ffprobe')).resolve()
+        tools = {'ffmpeg_path': ffmpeg, 'ffprobe_path': str(ffprobe)}
+        work = self.directory / 'single'
+        work.mkdir()
+        ranges = [(0.37, 2.37), (3.37, 5.37)]
+
+        with patch('edgecut.subprocess.run', wraps=subprocess.run) as processes:
+            single = edgecut.cut(source, *ranges[0], work, run=edgecut.run_quietly, **tools)
+            batch = edgecut.cut_many(source, ranges, self.directory / 'batch', jobs=2, **tools)
+
+        self.assertEqual({call.args[0][0] for call in processes.call_args_list}, {str(ffmpeg), str(ffprobe)})
+        for (start, end), output in zip([ranges[0], *ranges], [single, *batch]):
+            planned = edgecut.plan(source, start, end)
+            self.assert_exact_clip(output, source, start, end, copied=planned['body_frames'])
+
     def test_video_without_audio(self):
         source = self.directory / 'silent.mp4'
         make_video(source, audio_codec=None)

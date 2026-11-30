@@ -80,6 +80,18 @@ Both APIs accept optional `run(argv, engine) -> (returncode, output)` and
 runner that supports concurrent calls. Batch events include a zero-based `cut`
 index and may arrive concurrently.
 
+If your application bundles the executables, pass their paths to either API as
+the keyword arguments `ffmpeg_path` and `ffprobe_path`. Strings and
+`pathlib.Path` values are accepted. These executables are used for probing,
+cutting, and verification. Omit either argument to look up that tool on `PATH`.
+
+```python
+bin_dir = Path("/opt/my-app/bin")
+clip = edgecut.cut("movie.mp4", 0.37, 2.37, work,
+                   ffmpeg_path=bin_dir / "ffmpeg",
+                   ffprobe_path=bin_dir / "ffprobe")
+```
+
 Times use the source's absolute presentation timestamps. For sources with a nonzero
 start time (common in MPEG-TS), include that offset in `START` and `END`; inspect it
 with `ffprobe -v error -show_entries format=start_time -of default=nw=1 SOURCE`.

@@ -71,9 +71,9 @@ def exact_time(value):
     return Fraction(str(value)) if isinstance(value, float) else Fraction(value)
 
 
-def ffprobe(args, timeout=120, error=Unsupported):
+def ffprobe(args, timeout=120, error=Unsupported, *, ffprobe_path='ffprobe'):
     try:
-        result = subprocess.run(['ffprobe', '-v', 'error', *args, '-of', 'json'], stdin=subprocess.DEVNULL,
+        result = subprocess.run([str(ffprobe_path), '-v', 'error', *args, '-of', 'json'], stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise error(f'ffprobe took over {timeout} seconds') from None
@@ -85,11 +85,11 @@ def ffprobe(args, timeout=120, error=Unsupported):
         raise error('ffprobe returned invalid JSON') from None
 
 
-def first_nal_type(source, codec, at, timeout=120):
+def first_nal_type(source, codec, at, timeout=120, *, ffmpeg_path='ffmpeg'):
     """Type of the first picture NAL unit of the keyframe at `at` seconds."""
     bsf = 'h264_mp4toannexb' if codec == 'h264' else 'hevc_mp4toannexb'
     try:
-        data = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-seek_timestamp', '1',
+        data = subprocess.run([str(ffmpeg_path), '-v', 'error', '-nostdin', '-seek_timestamp', '1',
                                '-ss', seconds(at + EPSILON), '-i', str(source),
                                '-map', '0:v:0', '-c', 'copy', '-copypriorss', '1', '-bsf:v', bsf, '-frames:v', '1',
                                '-f', codec, '-'], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout).stdout
@@ -104,11 +104,11 @@ def first_nal_type(source, codec, at, timeout=120):
     return None
 
 
-def plan(source, start, end):
+def plan(source, start, end, *, ffmpeg_path='ffmpeg', ffprobe_path='ffprobe'):
     """Probe the source and decide the three parts, or raise Unsupported."""
     info = ffprobe(['-show_entries', 'stream=index,codec_type,codec_name,profile,pix_fmt,time_base,start_time,duration,color_range,'
                     'color_space,color_transfer,color_primaries:stream_disposition=attached_pic:'
-                    'stream_side_data=rotation:format=start_time,duration', str(source)])
+                    'stream_side_data=rotation:format=start_time,duration', str(source)], ffprobe_path=ffprobe_path)
     streams = info.get('streams', [])
     video = next((s for s in streams if s.get('codec_type') == 'video'
                   and not s.get('disposition', {}).get('attached_pic')), None)
@@ -135,7 +135,8 @@ def plan(source, start, end):
     seek, preroll = s, Fraction(1)
     while True:
         listed = ffprobe(['-select_streams', str(video['index']), '-read_intervals', f'{seconds(seek)}%{seconds(e + 3)}',
-                          '-show_entries', 'packet=pts,flags', str(source)], timeout=600)['packets']
+                          '-show_entries', 'packet=pts,flags', str(source)],
+                         timeout=600, ffprobe_path=ffprobe_path)['packets']
         # Packets in decode order. Only PTS is used: Matroska stores no DTS.
         if any(p.get('pts') is None for p in listed):
             raise Unsupported('packets without timestamps')
@@ -153,9 +154,12 @@ def plan(source, start, end):
     nals = {}
     safe_nals = IDR_TYPES[codec] | CRA_TYPES[codec]
 
+    def read_nal(i):
+        return first_nal_type(source, codec, packets[i][0], ffmpeg_path=ffmpeg_path)
+
     def key_nal(i):
         if i not in nals:
-            nals[i] = first_nal_type(source, codec, packets[i][0])
+            nals[i] = read_nal(i)
         return nals[i]
 
     def is_safe(i):
@@ -167,7 +171,7 @@ def plan(source, start, end):
     if len(keys) >= 2:
         picks = sorted({keys[0], keys[-1]})
         with ThreadPoolExecutor(max_workers=len(picks)) as pool:
-            nals.update(pool.map(lambda i: (i, first_nal_type(source, codec, packets[i][0])), picks))
+            nals.update(pool.map(lambda i: (i, read_nal(i)), picks))
 
     first = next((i for i in keys if is_safe(i)), None)
     last = next((i for i in reversed(keys) if first is not None and i > first and is_safe(i)), None)
@@ -234,26 +238,27 @@ def between(low, high, base):
 # a cue), so every step selects its frames or packets by source PTS. Input
 # seeks use absolute timestamps, including for files whose start time is nonzero.
 
-def body_command(source, p, work):
-    return ['ffmpeg', '-nostdin', '-y', '-copyts', '-seek_timestamp', '1',
+def body_command(source, p, work, *, ffmpeg_path='ffmpeg'):
+    return [str(ffmpeg_path), '-nostdin', '-y', '-copyts', '-seek_timestamp', '1',
             '-ss', seconds(p['k1']), '-to', seconds(p['k2'] + 1),
             '-i', str(source), '-map', f"0:{p['video']['index']}", '-c', 'copy', '-copypriorss', '1',
             '-bsf:v', between(p['k1'], p['k2'], p['video']['time_base']), *ts_output(work / 'body.ts', None)]
 
 
-def edge_command(source, p, work, name, first, frames, delay):
+def edge_command(source, p, work, name, first, frames, delay, *, ffmpeg_path='ffmpeg'):
     """Re-encode `frames` frames starting at the frame shown at `first`."""
     first_tick = ceil(first / Fraction(p['video']['time_base']))
-    return ['ffmpeg', '-nostdin', '-y', '-copyts', '-noaccurate_seek', '-seek_timestamp', '1',
+    return [str(ffmpeg_path), '-nostdin', '-y', '-copyts', '-noaccurate_seek', '-seek_timestamp', '1',
             '-ss', seconds(p[f'{name}_seek']),
             '-i', str(source), '-map', f"0:{p['video']['index']}",
             '-vf', f'select=gte(pts\\,{first_tick})', '-frames:v', str(frames), *encoder_args(p),
             *ts_output(work / f'{name}.ts', delay)]
 
 
-def body_timing(work):
+def body_timing(work, *, ffprobe_path='ffprobe'):
     """(first PTS - first DTS, last DTS) of the copied body, in source seconds."""
-    packets = ffprobe(['-show_entries', 'packet=pts_time,dts_time', str(work / 'body.ts')], error=CutFailed)['packets']
+    packets = ffprobe(['-show_entries', 'packet=pts_time,dts_time', str(work / 'body.ts')],
+                      error=CutFailed, ffprobe_path=ffprobe_path)['packets']
     if not packets:
         raise CutFailed('the copied body is empty')
     first, last = packets[0], packets[-1]
@@ -273,8 +278,8 @@ def edge_delays(p, timing):
     return delay, tail
 
 
-def mux_command(source, p, work, parts, tag=None):
-    command = ['ffmpeg', '-nostdin', '-y', '-copyts', '-itsoffset', str(-TS_OFFSET),
+def mux_command(source, p, work, parts, tag=None, *, ffmpeg_path='ffmpeg'):
+    command = [str(ffmpeg_path), '-nostdin', '-y', '-copyts', '-itsoffset', str(-TS_OFFSET),
                '-i', 'concat:' + '|'.join(str(work / f'{part}.ts') for part in parts)]
     maps = ['-map', '0:v']
     if p['audio']:
@@ -291,7 +296,7 @@ def mux_command(source, p, work, parts, tag=None):
             '-movflags', '+faststart', str(work / 'clip.mp4')]
 
 
-def verify(p, output, run, strict=False):
+def verify(p, output, run, strict=False, *, ffmpeg_path='ffmpeg', ffprobe_path='ffprobe'):
     """Check frame count, duration, packet order, and decode around each join.
 
     In strict mode any decoder stderr fails and every video packet must have
@@ -301,7 +306,7 @@ def verify(p, output, run, strict=False):
     """
     info = ffprobe(['-select_streams', 'v:0', '-count_packets',
                     '-show_entries', 'stream=codec_type,nb_read_packets:format=duration:packet=dts',
-                    str(output)], error=CutFailed)
+                    str(output)], error=CutFailed, ffprobe_path=ffprobe_path)
     count = next((int(s['nb_read_packets']) for s in info.get('streams', []) if s.get('codec_type') == 'video'), 0)
     expected = p['head_frames'] + p['body_frames'] + p['tail_frames']
     if count != expected:
@@ -321,7 +326,7 @@ def verify(p, output, run, strict=False):
         raise CutFailed('output packet timestamps are not strictly increasing' if strict
                         else 'output packet timestamps go backwards')
     joins = [0] + [float(k - p['first_frame']) for k, n in ((p['k1'], p['head_frames']), (p['k2'], p['tail_frames'])) if n]
-    command = ['ffmpeg', '-nostdin', '-v', 'error']
+    command = [str(ffmpeg_path), '-nostdin', '-v', 'error']
     for join in joins:
         command += ['-ss', seconds(max(0, join - 1)), '-t', '2', '-i', str(output)]
     for index in range(len(joins)):
@@ -350,7 +355,8 @@ def check_work_paths(source, work):
         check_source_path(source, work / name)
 
 
-def cut(source, start, end, work, run=run_quietly, event=lambda status, **details: None, strict=False):
+def cut(source, start, end, work, run=run_quietly, event=lambda status, **details: None, strict=False, *,
+        ffmpeg_path='ffmpeg', ffprobe_path='ffprobe'):
     """Write the clip [start, end) seconds of `source` to work/clip.mp4 and return its path.
 
     `run(argv, engine)` runs and logs one command and returns (returncode,
@@ -359,10 +365,12 @@ def cut(source, start, end, work, run=run_quietly, event=lambda status, **detail
     parallel when `run` is known to be safe for concurrent use (the default
     runner, or a runner marked `parallel_safe = True`). `strict` makes
     verification reject any decoder stderr and missing or non-increasing DTS.
+    Set `ffmpeg_path` and `ffprobe_path` to use specific executables instead of
+    the default names resolved through PATH.
     """
     source, work = Path(source), Path(work)
     check_work_paths(source, work)
-    p = plan(source, start, end)
+    p = plan(source, start, end, ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path)
     event('plan', engine=ENGINE, codec=p['codec'], k1=float(p['k1']), k2=float(p['k2']),
           head_frames=p['head_frames'], body_frames=p['body_frames'], tail_frames=p['tail_frames'])
     def step(name, command):
@@ -370,15 +378,17 @@ def cut(source, start, end, work, run=run_quietly, event=lambda status, **detail
         if returncode:
             raise CutFailed(f'{name} step exited with {returncode}: ' + text.strip()[-300:])
 
-    step('body', body_command(source, p, work))
-    head_delay, tail_delay = edge_delays(p, body_timing(work))
+    step('body', body_command(source, p, work, ffmpeg_path=ffmpeg_path))
+    head_delay, tail_delay = edge_delays(p, body_timing(work, ffprobe_path=ffprobe_path))
     parts = ['body']
     edges = []
     if p['head_frames']:
-        edges.append(('head', edge_command(source, p, work, 'head', p['first_frame'], p['head_frames'], head_delay)))
+        edges.append(('head', edge_command(source, p, work, 'head', p['first_frame'], p['head_frames'],
+                                           head_delay, ffmpeg_path=ffmpeg_path)))
         parts.insert(0, 'head')
     if p['tail_frames']:
-        edges.append(('tail', edge_command(source, p, work, 'tail', p['k2'], p['tail_frames'], tail_delay)))
+        edges.append(('tail', edge_command(source, p, work, 'tail', p['k2'], p['tail_frames'],
+                                           tail_delay, ffmpeg_path=ffmpeg_path)))
         parts.append('tail')
     if len(edges) == 2 and getattr(run, 'parallel_safe', run is run_quietly):
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -390,10 +400,10 @@ def cut(source, start, end, work, run=run_quietly, event=lambda status, **detail
     else:
         for name, command in edges:
             step(name, command)
-    step('mux', mux_command(source, p, work, parts))
+    step('mux', mux_command(source, p, work, parts, ffmpeg_path=ffmpeg_path))
     output = work / 'clip.mp4'
     try:
-        verify(p, output, run, strict=strict)
+        verify(p, output, run, strict=strict, ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path)
     except CutFailed as exc:
         # hvc1 keeps parameter sets only in hvcC. Head, body and tail are
         # encoded separately, so their VPS/SPS/PPS can differ; in that case the
@@ -402,18 +412,20 @@ def cut(source, start, end, work, run=run_quietly, event=lambda status, **detail
         if p['codec'] != 'hevc' or 'decode errors near a join' not in str(exc):
             raise
         event('fallback', codec='hevc', tag='hev1')
-        step('mux', mux_command(source, p, work, parts, tag='hev1'))
-        verify(p, output, run, strict=strict)
+        step('mux', mux_command(source, p, work, parts, tag='hev1', ffmpeg_path=ffmpeg_path))
+        verify(p, output, run, strict=strict, ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path)
     return output
 
 
-def cut_many(source, ranges, work, run=run_quietly, event=lambda status, **details: None, jobs=4, strict=False):
+def cut_many(source, ranges, work, run=run_quietly, event=lambda status, **details: None, jobs=4, strict=False, *,
+             ffmpeg_path='ffmpeg', ffprobe_path='ffprobe'):
     """Cut several ranges at once, returning their paths in input order.
 
     Each clip gets its own directory under `work` (``cut-000/clip.mp4``, ...).
     Ranges are cut concurrently when `run` is safe for concurrent use; head and
     tail are kept sequential inside each cut to avoid oversubscribing the CPU.
-    If one range fails, the others may already have been written.
+    Both executable paths apply to every cut. If one range fails, the others
+    may already have been written.
     """
     source, work = Path(source), Path(work)
     ranges = [(start, end) for start, end in ranges]
@@ -433,7 +445,8 @@ def cut_many(source, ranges, work, run=run_quietly, event=lambda status, **detai
         edge_run.parallel_safe = False
         def cut_event(status, **details):
             event(status, cut=index, **details)
-        return cut(source, start, end, folder, run=edge_run, event=cut_event, strict=strict)
+        return cut(source, start, end, folder, run=edge_run, event=cut_event, strict=strict,
+                   ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path)
 
     if jobs == 1 or not getattr(run, 'parallel_safe', run is run_quietly):
         return [one(index, start, end) for index, (start, end) in enumerate(ranges)]

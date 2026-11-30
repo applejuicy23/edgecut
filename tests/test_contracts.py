@@ -231,7 +231,7 @@ class FallbackTests(unittest.TestCase):
                 'first_frame': Fraction(0), 'k1': Fraction(0), 'k2': Fraction(1)}
         run = Mock(return_value=(0, ''))
         run.parallel_safe = False
-        mux = Mock(side_effect=lambda source, p, work, parts, tag=None: ['mux', tag or 'hvc1'])
+        mux = Mock(side_effect=lambda source, p, work, parts, tag=None, *, ffmpeg_path: [ffmpeg_path, tag or 'hvc1'])
         verify = Mock(side_effect=[edgecut.CutFailed('decode errors near a join: bad RPS'), None])
         with patch.multiple(edgecut,
                             plan=Mock(return_value=plan),
@@ -241,8 +241,13 @@ class FallbackTests(unittest.TestCase):
                             edge_command=Mock(return_value=['edge']),
                             mux_command=mux,
                             verify=verify):
-            edgecut.cut('source.mp4', 0, 1, Path('/work'), run=run)
+            edgecut.cut('source.mp4', 0, 1, Path('/work'), run=run,
+                        ffmpeg_path='custom ffmpeg', ffprobe_path='custom ffprobe')
         self.assertEqual(mux.call_count, 2)
+        self.assertTrue(all(call.kwargs['ffmpeg_path'] == 'custom ffmpeg' for call in mux.call_args_list))
+        for call in verify.call_args_list:
+            self.assertEqual(call.kwargs['ffmpeg_path'], 'custom ffmpeg')
+            self.assertEqual(call.kwargs['ffprobe_path'], 'custom ffprobe')
         self.assertIsNone(mux.call_args_list[0].kwargs.get('tag'))
         self.assertEqual(mux.call_args_list[1].kwargs['tag'], 'hev1')
         self.assertEqual(verify.call_count, 2)
